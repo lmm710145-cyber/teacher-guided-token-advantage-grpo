@@ -9,6 +9,7 @@ from training.env_clients import Bridge, Client
 from training.rollout import RolloutSession
 from training.protocol import format_valid
 from training.passk import wilson
+from training.budgets import collection_usage
 
 
 def stagnant(ts):
@@ -329,9 +330,17 @@ class Sampler:
         summaries = []
         orders = {}
         seen = set()
+        remaining = request.get('remaining_budget', {})
+        stop_reason = None
         if len(self.train) < target:
             raise ValueError("Training split has fewer tasks than one update requires")
         while len(accepted) < target and len(summaries) < limit:
+            if remaining.get('generated_tokens') is not None and sum(e['generated_tokens'] for e in all_episodes) >= remaining['generated_tokens']:
+                stop_reason = 'generated_tokens'
+                break
+            if remaining.get('training_seconds') is not None and time.monotonic() - started >= remaining['training_seconds']:
+                stop_reason = 'training_seconds'
+                break
             if time.monotonic() - started > c["max_collection_seconds"]:
                 break
             n = min(
@@ -340,6 +349,11 @@ class Sampler:
                 limit - len(summaries),
                 len(self.train) - len(seen),
             )
+            if remaining.get('sampled_trajectories') is not None:
+                affordable = max(0, int(remaining['sampled_trajectories']) - len(all_episodes)) // gsize
+                n = min(n, affordable)
+                if affordable == 0:
+                    stop_reason = 'sampled_trajectories'
             if n == 0:
                 break
             tasks = []
@@ -402,6 +416,8 @@ class Sampler:
                 ),
             )
         result = dict(
+            complete=len(accepted) == target,
+            budget_stop_reason=stop_reason,
             step=request["step"],
             start_cursor=request.get("cursor", 0),
             cursor=cursor,
@@ -419,8 +435,11 @@ class Sampler:
             nonconstant_groups=sum(g["nonconstant"] for g in summaries),
             zero_variance_groups=sum(not g["nonconstant"] for g in summaries),
         )
+        result['usage'] = collection_usage(result)
+        result['zero_variance_groups'] = result['usage']['zero_variance_groups']
+        result['singleton_groups'] = result['usage']['singleton_groups']
         write_json(request["output"], result)
-        if len(accepted) != target:
+        if len(accepted) != target and stop_reason is None:
             raise RuntimeError(
                 f"Collection budget exhausted: {len(accepted)}/{target} groups. No partial optimizer update performed."
             )

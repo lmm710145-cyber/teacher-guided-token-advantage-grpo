@@ -187,6 +187,12 @@ ALFWorld 最多 30 轮、WebShop 最多 10 轮，每轮最多输出 256 token，
 
 ## 目标函数与注意事项
 
+训练预算可用 `--set max_sampled_trajectories=10000`、`--set max_generated_tokens=2000000`、
+`--set max_teacher_tokens=1000000`、`--set max_training_seconds=3600` 配置，默认均为 `null`（不设额外限制）。
+`budget.json` 累计记录所有候选采样（包括被筛除组）、教师打分与有效更新；
+预算停止写入 `budget_exhausted.json`，不写训练完成标记。
+计数、阶段边界和续训规则见 [预算统计](docs/BUDGETS.md)。
+
 令 `pT` 为教师分布、`pS_old` 为更新前学生分布，`S_K` 为教师 top-K 支持集。所有打分使用温度 1：
 
 ```text

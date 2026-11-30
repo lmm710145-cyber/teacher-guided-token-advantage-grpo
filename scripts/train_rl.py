@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from training.config import load, fingerprint
+from training.budgets import BudgetLedger, collection_usage, teacher_usage
 
 
 def main():
@@ -60,17 +61,25 @@ def main():
         print(json.dumps(result), flush=True)
 
     def signals(fs, student, reference, teacher):
+        started = time.monotonic()
+        usage = teacher_usage(fs, c['method'])
+        usage['teacher_seconds'] = 0.0
         if c["method"] == "opd":
-            return rt.score(teacher, fs, c["scoring_micro_batch"])[0]
-        refs = rt.score(reference, fs, c["scoring_micro_batch"])[0]
+            refs, stats = rt.score(teacher, fs, c["scoring_micro_batch"])
+            usage['teacher_seconds'] = stats['seconds']
+        else:
+            refs = rt.score(reference, fs, c["scoring_micro_batch"])[0]
         if c["method"] == "hybrid":
-            lps, _ = rt.score(teacher, fs, c["scoring_micro_batch"])
+            lps, stats = rt.score(teacher, fs, c["scoring_micro_batch"])
+            usage['teacher_seconds'] = stats['seconds']
             for f, lp in zip(fs, lps):
                 f["teacher_logprobs"] = lp
         elif c["method"] == "tokenadv":
-            support, _ = rt.score_topk(teacher, fs, c, c["scoring_micro_batch"])
+            support, stats = rt.score_topk(teacher, fs, c, c["scoring_micro_batch"])
+            usage['teacher_seconds'] = stats['seconds']
             rt.freeze_advantages(student, fs, support, c, c["scoring_micro_batch"])
-        return refs
+        usage['scoring_seconds'] = usage['training_seconds'] = time.monotonic() - started
+        return refs, usage
 
     def update(student, opt, fs, refs, step):
         return getattr(rt, c["method"] + "_update")(
@@ -120,7 +129,7 @@ def main():
             }
             checks = dict(before=parity(student, before, rt.score))
             status("preflight_gradient")
-            refs = signals(fs, student, reference, teacher)
+            refs, _ = signals(fs, student, reference, teacher)
             opt = rt.optimizer(student, c)
             checks["update"] = update(student, opt, fs, refs, 1)
             # Long, dense generated-token stress tests the documented full context budget.
@@ -146,7 +155,7 @@ def main():
             old, _ = rt.score(student, long, c["scoring_micro_batch"])
             for f, lp in zip(long, old):
                 f["behavior_logprobs"] = lp.tolist()
-            refs = signals(long, student, reference, teacher)
+            refs, _ = signals(long, student, reference, teacher)
             opt = rt.optimizer(student, c)
             checks["full_context_stress"] = update(student, opt, long, refs, 1)
             budget = (
@@ -162,7 +171,7 @@ def main():
                 < budget
             )
             restore(student, weights)
-            refs = signals(fs, student, reference, teacher)
+            refs, _ = signals(fs, student, reference, teacher)
             opt = rt.optimizer(student, c)
             update(student, opt, fs, refs, 1)
             target = folder / "updated-adapter"
@@ -209,6 +218,24 @@ def main():
             state = json.loads((current / "state.json").read_text())
             assert state["fingerprint"] == identity
             step, cursor = state["step"], state["cursor"]
+        ledger_path = run / 'budget.json'
+        if candidates and not ledger_path.exists():
+            raise ValueError('Historical checkpoints have no budget ledger; use a new run')
+        ledger = BudgetLedger(ledger_path, c, identity)
+        ledger.recover(run)
+        if ledger.totals().get('effective_updates', 0) != step:
+            raise ValueError('Budget ledger does not match the latest durable checkpoint')
+
+        def stop_for_budget(reason):
+            ledger.stop(reason)
+            result = dict(complete=False, reason=reason, steps=step,
+                          totals=ledger.totals(), finished_at=time.time())
+            rt.write_json(run / 'budget_exhausted.json', result)
+            status('budget_exhausted', **result)
+
+        if ledger.data['stop_reason']:
+            stop_for_budget(ledger.data['stop_reason'])
+            return
         status("starting_sampler", step=step)
         worker = Worker(config_path, run)
 
@@ -242,32 +269,55 @@ def main():
             torch.cuda.set_rng_state_all(state["cuda_rng"])
             random.setstate(state["python_rng"])
         while step < c["max_steps"]:
-            step += 1
-            folder = run / "batches" / f"update-{step}"
+            next_step = step + 1
+            folder = run / "batches" / f"update-{next_step}"
             folder.mkdir(parents=True, exist_ok=True)
             bp = folder / "batch.json"
-            status("collecting", step=step, total=c["max_steps"], cursor=cursor)
+            # A cached full batch has already paid its sampling cost. Resume it
+            # just as an uninterrupted run would, even at the sampling cap.
+            reason = ledger.exhausted({'training_seconds'}) if bp.exists() else ledger.exhausted()
+            if reason:
+                stop_for_budget(reason)
+                return
+            status("collecting", step=next_step, total=c["max_steps"], cursor=cursor)
+            collect_event = f'collect:{next_step}'
             if not bp.exists():
-                worker.call(
-                    "collect",
-                    adapter=str(current),
-                    version=100 + step,
-                    step=step,
-                    cursor=cursor,
-                    output=str(bp),
-                )
+                ledger.begin(collect_event)
+                try:
+                    worker.call(
+                        "collect", adapter=str(current), version=100 + next_step,
+                        step=next_step, cursor=cursor, output=str(bp),
+                        remaining_budget=ledger.remaining(),
+                    )
+                finally:
+                    # Even a failed collection can have a complete cost record.
+                    if bp.exists():
+                        ledger.finish(collect_event, collection_usage(json.loads(bp.read_text())))
             batch = json.loads(bp.read_text())
+            ledger.finish(collect_event, collection_usage(batch))
             assert batch["adapter_sha256"] == rt.digest(
                 current / "adapter_model.safetensors"
             )
-            assert (
-                batch["start_cursor"] == cursor
-                and len(batch["episodes"]) == c["batch_size"]
-            )
+            assert batch['start_cursor'] == cursor
+            if not batch.get('complete', False):
+                if batch.get('budget_stop_reason'):
+                    stop_for_budget(batch['budget_stop_reason'])
+                    return
+                raise RuntimeError('Incomplete collection; no partial optimizer update performed')
+            assert len(batch['episodes']) == c['batch_size']
             worker.call("sleep")
             fs = rt.features(batch["episodes"])
-            status("scoring", step=step)
-            refs = signals(fs, student, reference, teacher)
+            required = teacher_usage(fs, c['method'])['teacher_target_tokens']
+            remaining_teacher = ledger.remaining().get('teacher_target_tokens')
+            reason = ledger.exhausted({'training_seconds'})
+            if reason or (remaining_teacher is not None and required > remaining_teacher):
+                stop_for_budget(reason or 'teacher_target_tokens')
+                return
+            status("scoring", step=next_step)
+            score_event = f'score:{next_step}:{len(ledger.data["events"])}'
+            ledger.begin(score_event)
+            refs, usage = signals(fs, student, reference, teacher)
+            ledger.finish(score_event, usage)
             if c["method"] == "tokenadv":
                 torch.save(
                     [
@@ -287,33 +337,45 @@ def main():
                     ],
                     folder / "token_advantages.pt",
                 )
-            status("updating", step=step)
-            stats = update(student, opt, fs, refs, step)
+            reason = ledger.exhausted({'training_seconds'})
+            if reason:
+                stop_for_budget(reason)
+                return
+            status("updating", step=next_step)
+            update_event = f'update:{next_step}'
+            ledger.begin(update_event)
+            stats = update(student, opt, fs, refs, next_step)
             rt.write_json(folder / "update.json", stats)
             rt.write_json(folder / "behavior.json", rt.audit(batch["episodes"]))
-            current = run / "checkpoints" / f"step-{step}"
+            current = run / "checkpoints" / f"step-{next_step}"
             cursor = batch["cursor"]
             rt.save(
                 student,
                 opt,
                 current,
-                dict(step=step, cursor=cursor, fingerprint=identity, config=c),
+                dict(step=next_step, cursor=cursor, fingerprint=identity, config=c),
             )
+            step = next_step
+            ledger.finish(update_event, dict(effective_updates=1, update_seconds=stats['seconds'],
+                                             training_seconds=stats['seconds']))
             with (run / "metrics.jsonl").open("a") as f:
-                f.write(json.dumps(dict(stats, cursor=cursor)) + "\n")
+                f.write(json.dumps(dict(stats, cursor=cursor, cumulative_usage=ledger.totals())) + "\n")
             if step in c["eval_steps"]:
                 evaluate(step)
         rt.write_json(
             run / "complete.json",
-            dict(complete=True, steps=step, finished_at=time.time()),
+            dict(complete=True, steps=step, finished_at=time.time(), cumulative_usage=ledger.totals()),
         )
         status("complete", step=step)
     except BaseException:
         status("failed", error=traceback.format_exc())
         raise
     finally:
-        if worker:
-            worker.close()
+        try:
+            if worker:
+                worker.close()
+        finally:
+            lock.close()
 
 
 if __name__ == "__main__":

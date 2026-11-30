@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+from .budgets import LIMITS, validate_limits
 
 ROOT = Path(__file__).resolve().parents[1]
 METHODS = ("grpo", "opd", "hybrid", "tokenadv")
@@ -14,6 +15,9 @@ def path(value):
 
 def load(filename, overrides=()):
     c = json.loads(Path(filename).read_text())
+    if c.get('method') in METHODS:
+        for key in LIMITS:
+            c.setdefault(key, None)
     for item in overrides:
         key, value = item.split("=", 1)
         if key not in c:
@@ -44,6 +48,7 @@ def load(filename, overrides=()):
 
 
 def validate(c):
+    validate_limits(c)
     if c["sampling"] != dict(temperature=1.0, top_p=1.0, top_k=-1):
         raise ValueError(
             "On-policy estimators require the untruncated T=1 distribution"
