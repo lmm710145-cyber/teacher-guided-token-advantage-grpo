@@ -14,6 +14,8 @@ from training.objectives import (
     student_baseline,
     combine_advantages,
     clipped_objective,
+    advantage_diagnostics,
+    clipping_diagnostics,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -250,7 +252,7 @@ def freeze_advantages(model, fs, support, c, micro=2):
                 r = support[i]["reward"]
                 b = baseline[take]
                 a = torch.full_like(r, f["advantage"])
-                combined, local = combine_advantages(a, r, b, c["token_lambda"])
+                combined, local = combine_advantages(a, r, b, c["token_lambda"], mode=c.get('token_advantage_mode', 'centered'))
                 assert (
                     torch.isfinite(combined).all()
                     and ((b >= 0) & (b <= 1.000001)).all()
@@ -277,7 +279,7 @@ def freeze_advantages(model, fs, support, c, micro=2):
             peak_reserved_gib=torch.cuda.max_memory_reserved() / 2**30,
             behavior_logprob_abs_error_mean=float(err.mean()),
             behavior_logprob_abs_error_p99=float(err.quantile(0.99)),
-            **advantage_stats(fs, c),
+            **(advantage_stats(fs, c) if c.get('tokenadv_diagnostics', True) else {}),
         )
     finally:
         model.cpu()
@@ -285,44 +287,7 @@ def freeze_advantages(model, fs, support, c, micro=2):
 
 
 def advantage_stats(fs, c):
-    cat = lambda key: torch.cat([f[key].float() for f in fs])
-    r, b, a, total, mass, hit = [
-        cat(k)
-        for k in (
-            "token_reward",
-            "token_baseline",
-            "token_advantage",
-            "combined_advantage",
-            "teacher_topk_mass",
-            "teacher_topk_hit",
-        )
-    ]
-    g = torch.cat([torch.full_like(f["token_advantage"], f["advantage"]) for f in fs])
-    nonzero = g != 0
-    rms = lambda x: float(x.square().mean().sqrt())
-    return dict(
-        teacher_top_k=c["teacher_top_k"],
-        token_lambda=c["token_lambda"],
-        reward_mean=float(r.mean()),
-        baseline_mean=float(b.mean()),
-        local_mean=float(a.mean()),
-        local_rms=rms(a),
-        local_min=float(a.min()),
-        local_max=float(a.max()),
-        trajectory_rms=rms(g),
-        weighted_local_rms=c["token_lambda"] * rms(a),
-        teacher_topk_mass_mean=float(mass.mean()),
-        teacher_topk_hit_rate=float(hit.mean()),
-        zero_trajectory_advantage_token_fraction=float((~nonzero).float().mean()),
-        negative_trajectory_positive_local_fraction=float(
-            ((g < 0) & (a > 0)).float().mean()
-        ),
-        nonzero_trajectory_sign_flip_rate=float(
-            (total[nonzero] * g[nonzero] < 0).float().mean()
-        )
-        if nonzero.any()
-        else None,
-    )
+    return advantage_diagnostics(fs, c)
 
 
 def tokenadv_update(
@@ -340,6 +305,7 @@ def tokenadv_update(
     nt = sum(len(f["target_positions"]) for f in fs)
     assert n > 0 and nt > 0
     totals = dict(loss=0.0, policy_loss=0.0, kl=0.0, clip_fraction=0.0)
+    clipping = dict(ratio_outside_clip_fraction=0.0, active_policy_clip_fraction=0.0)
     errors = []
     mb = []
     trainable = [p for p in model.parameters() if p.requires_grad]
@@ -397,6 +363,9 @@ def tokenadv_update(
         totals["clip_fraction"] += float(
             ((ratio.detach() - 1).abs().gt(c["clip_epsilon"]) * weights).sum()
         )
+        if c.get('tokenadv_diagnostics', True):
+            for key, value in clipping_diagnostics(ratio, adv, weights, c['clip_epsilon']).items():
+                clipping[key] += value
         errors.append((lp.detach() - old).abs().cpu())
         mb.append(dict(rows=len(ix), length=max(len(f["input_ids"]) for f in rows)))
     err = torch.cat(errors)
@@ -435,7 +404,8 @@ def tokenadv_update(
         step=step,
         lr=lr,
         **totals,
-        **advantage_stats(fs, c),
+        **(dict(advantage_stats(fs, c), **clipping) if c.get('tokenadv_diagnostics', True) else {}),
+        tokenadv_gradient_diagnostics=diagnostics,
         **diagnostic,
         grad_norm_before_clip=float(norm),
         parameters_changed=changed,

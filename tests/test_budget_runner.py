@@ -119,6 +119,35 @@ class BudgetRunnerTests(unittest.TestCase):
             )
             rt.write_json(path / "complete.json", dict(complete=True))
 
+        def freeze_advantages(model, fs, support, config, micro):
+            from training.objectives import combine_advantages
+
+            for f in fs:
+                reward = torch.full((len(f["target_positions"]),), 0.8)
+                baseline = torch.full_like(reward, 0.2)
+                combined, local = combine_advantages(
+                    torch.full_like(reward, f["advantage"]),
+                    reward,
+                    baseline,
+                    config["token_lambda"],
+                    mode=config["token_advantage_mode"],
+                )
+                f.update(
+                    token_reward=reward,
+                    token_baseline=baseline,
+                    token_advantage=local,
+                    combined_advantage=combined,
+                    teacher_topk_mass=torch.ones_like(reward),
+                    teacher_topk_hit=torch.ones_like(reward, dtype=torch.bool),
+                )
+
+        def update(model, opt, fs, refs, config, step, micro, **kwargs):
+            if method == "tokenadv":
+                calls.append(
+                    ("update", kwargs["diagnostics"], config["token_advantage_mode"])
+                )
+            return dict(seconds=3, step=step)
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(
@@ -162,10 +191,17 @@ class BudgetRunnerTests(unittest.TestCase):
                 )
             )
             stack.enter_context(
-                patch.object(
-                    rt, method + "_update", return_value=dict(seconds=3, step=1)
-                )
+                patch.object(rt, method + "_update", side_effect=update)
             )
+            if method == "tokenadv":
+                stack.enter_context(
+                    patch.object(
+                        rt, "score_topk", return_value=([], {"seconds": 0.001})
+                    )
+                )
+                stack.enter_context(
+                    patch.object(rt, "freeze_advantages", side_effect=freeze_advantages)
+                )
             stack.enter_context(patch.object(rt, "save", side_effect=save))
             stack.enter_context(patch.object(rt, "audit", return_value={}))
             train_rl.main()
@@ -212,6 +248,36 @@ class BudgetRunnerTests(unittest.TestCase):
             self.assertEqual(budget["totals"]["sampled_trajectories"], 4)
             self.assertEqual(budget["totals"].get("effective_updates", 0), 0)
             self.assertEqual(budget["totals"].get("teacher_target_tokens", 0), 0)
+
+    def test_tokenadv_entrypoint_wires_switches_and_saves_signals(self):
+        for enabled, gradients, mode in (
+            (True, False, "centered"),
+            (False, False, "reward_only"),
+            (True, True, "trajectory_only"),
+        ):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                run, calls = self.run_training(
+                    Path(d),
+                    dict(
+                        tokenadv_diagnostics=enabled,
+                        tokenadv_gradient_diagnostics=gradients,
+                        token_advantage_mode=mode,
+                    ),
+                    method="tokenadv",
+                )
+                self.assertEqual(calls.count(("update", gradients, mode)), 2)
+                files = list((run / "batches").rglob("token_advantages.pt"))
+                self.assertEqual(len(files), 2)
+                for path in files:
+                    rows = torch.load(path, weights_only=True)
+                    self.assertIn("teacher_topk_hit", rows[0])
+                    self.assertIn("teacher_topk_mass", rows[0])
+                    report = path.with_name("advantage_diagnostics.json")
+                    self.assertEqual(report.exists(), enabled)
+                    if enabled:
+                        self.assertEqual(
+                            json.loads(report.read_text())["token_advantage_mode"], mode
+                        )
 
 
 if __name__ == "__main__":

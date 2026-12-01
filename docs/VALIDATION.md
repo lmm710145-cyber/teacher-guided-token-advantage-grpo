@@ -2,6 +2,15 @@
 
 本记录描述代码整理后的工程检查，不包含模型实验成绩或历史 checkpoint 选择。
 
+## Token advantage 诊断与消融验证
+
+本次在 macOS、Python 3.12、CPU PyTorch 环境执行全部 42 项测试通过，新增 9 项覆盖：
+三个消融目标及停止梯度、λ=0 的 loss/gradient 等价性、统计分母与零优势组、切分不变性、
+ratio 越界与实际 clipping 的区别、配置拒错、诊断开关前后的真实优化器参数一致性，
+以及真实训练入口传递开关和写入逐 token/汇总文件。入口与优化器测试用 CPU 替代 GPU
+设备操作；没有运行 CUDA/vLLM 或 ALFWorld/WebShop 在线训练，未生成模型效果结果。
+静态未定义变量与空白检查通过。此前验证记录保持各自原有范围。
+
 ## 预算统计功能验证
 
 预算统计改动在 macOS、Python 3.12、CPU PyTorch 环境执行全部 33 项测试通过，

@@ -204,6 +204,8 @@ A_t    = A_group + λ · a_t
 
 教师 top-K 概率来自**完整词表 softmax**，不在 top-K 内重新归一化。教师奖励、学生基线、局部优势均在参数更新前冻结；先把优势相加，再进行一次 PPO clipping。λ=0 时退化为相同轨迹集合上的 GRPO 目标。局部教师信号不保证每个正确步骤的最终优势为正。
 
+`--set token_advantage_mode=reward_only` 可移除学生基线，`trajectory_only` 可移除局部信号。默认记录 top-K 命中、优势尺度/冲突及实际 clipping 比例；`--set tokenadv_diagnostics=false` 关闭汇总，`--set tokenadv_gradient_diagnostics=true` 启用额外梯度诊断。各条件需新建 run 并重新预检，字段分母与对照边界见 [诊断与消融](docs/TOKEN_DIAGNOSTICS.md)。
+
 常规 OPD 使用 `-(log pT(y)-stopgrad(log pS(y))) × log pS(y)` 的 sampled reverse-KL surrogate，按整批生成 token 平均。hybrid 则是该项乘 `opd_weight` 后，加到 GRPO 与固定参考 KL 上。它与概率奖励 token advantage 是不同方法。
 
 纯 GRPO 默认跳过奖励完全相同的组，最多尝试 256 组/更新；耗尽预算则报错，不做部分更新。OPD 使用全部 on-policy 轨迹；hybrid/tokenadv 保留零方差组，组优势设为 0，教师信号仍参与更新。格式错误、循环与失败会记录，不作为 OPD 成功轨迹筛选条件。

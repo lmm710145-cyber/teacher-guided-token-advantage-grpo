@@ -18,6 +18,9 @@ def load(filename, overrides=()):
     if c.get('method') in METHODS:
         for key in LIMITS:
             c.setdefault(key, None)
+        c.setdefault('token_advantage_mode', 'centered')
+        c.setdefault('tokenadv_diagnostics', True)
+        c.setdefault('tokenadv_gradient_diagnostics', False)
     for item in overrides:
         key, value = item.split("=", 1)
         if key not in c:
@@ -49,6 +52,14 @@ def load(filename, overrides=()):
 
 def validate(c):
     validate_limits(c)
+    mode = c.get('token_advantage_mode', 'centered')
+    if mode not in ('centered', 'reward_only', 'trajectory_only'):
+        raise ValueError('Unknown token_advantage_mode')
+    for key in ('tokenadv_diagnostics', 'tokenadv_gradient_diagnostics'):
+        if type(c.get(key, key == 'tokenadv_diagnostics')) is not bool:
+            raise ValueError(key + ' must be boolean')
+    if c['method'] != 'tokenadv' and (mode != 'centered' or c.get('tokenadv_gradient_diagnostics', False)):
+        raise ValueError('Token advantage ablations/gradient diagnostics require method=tokenadv')
     if c["sampling"] != dict(temperature=1.0, top_p=1.0, top_k=-1):
         raise ValueError(
             "On-policy estimators require the untruncated T=1 distribution"

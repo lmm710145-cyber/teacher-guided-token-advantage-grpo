@@ -82,8 +82,9 @@ def main():
         return refs, usage
 
     def update(student, opt, fs, refs, step):
+        options = {'diagnostics': c.get('tokenadv_gradient_diagnostics', False)} if c['method'] == 'tokenadv' else {}
         return getattr(rt, c["method"] + "_update")(
-            student, opt, fs, refs, c, step, c["training_micro_batch"]
+            student, opt, fs, refs, c, step, c["training_micro_batch"], **options
         )
 
     def restore(student, weights):
@@ -319,6 +320,8 @@ def main():
             refs, usage = signals(fs, student, reference, teacher)
             ledger.finish(score_event, usage)
             if c["method"] == "tokenadv":
+                if c.get('tokenadv_diagnostics', True):
+                    rt.write_json(folder / 'advantage_diagnostics.json', rt.advantage_stats(fs, c))
                 torch.save(
                     [
                         {
@@ -331,6 +334,8 @@ def main():
                                 "token_baseline",
                                 "token_advantage",
                                 "combined_advantage",
+                                "teacher_topk_mass",
+                                "teacher_topk_hit",
                             )
                         }
                         for f in fs
