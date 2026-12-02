@@ -236,3 +236,6 @@ CUDA_VISIBLE_DEVICES="" envs/train/bin/python -m unittest discover -s tests -v
 评测目录写入 `summary.json`、请求清单、逐任务轨迹与进度；训练目录写入 `status.json`、`metrics.jsonl`、采样批次和完整续训状态。成功定义是 ALFWorld `won`、WebShop reward ≥ 1；格式遵循率是所有实际输出回合中通过格式检查的比例，不能替代任务成功率。
 
 本次打包检查的范围与限制见 [验证记录](docs/VALIDATION.md)。上游代码、提示词和数据归属见 [第三方说明](THIRD_PARTY_NOTICES.md)。
+
+多方法、多种子和 K/λ 消融可用 `scripts/run_experiments.py` 串行调度。
+支持计划预览、共享输入检查、独立运行目录和失败后续跑，见 [实验调度](docs/EXPERIMENTS.md)。
