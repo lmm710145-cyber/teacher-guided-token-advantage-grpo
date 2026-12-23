@@ -2,6 +2,8 @@
 
 面向 **ALFWorld / WebShop** 的单卡 agent 训练代码：Qwen3-4B 教师 SFT → GRPO、Qwen3-1.7B 学生 SFT 冷启动，以及学生 GRPO、OPD、OPD+GRPO、teacher top-K token-level advantage + GRPO。
 
+**全参数实验入口**见 [full_parameter](full_parameter/README.md)。这里收录了随机化 WebShop、ALFWorld、Top-64 权重消融与中断恢复代码，每个任务在线采样 8 条轨迹。下文介绍仓库原有的 LoRA 流程。
+
 ## 方法与代码
 
 | 训练方式 | 入口/核心实现 | 监督来源 |
